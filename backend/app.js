@@ -111,10 +111,10 @@ function createApp({
   // Any unmatched /api/* route returns 404 JSON
   app.use('/api', notFoundHandler);
 
-  // Serve compiled React frontend if built (for LAN / single-origin production usage)
+  // Serve compiled React frontend locally if built (disabled on Vercel serverless backend)
   const frontendDistDir = path.resolve(__dirname, '..', 'frontend', 'dist');
   const indexHtmlPath = path.join(frontendDistDir, 'index.html');
-  if (process.env.SERVE_FRONTEND !== 'false' && fs.existsSync(indexHtmlPath)) {
+  if (!process.env.VERCEL && process.env.SERVE_FRONTEND !== 'false' && fs.existsSync(indexHtmlPath)) {
     app.use(express.static(frontendDistDir));
     app.get('*', (req, res, next) => {
       if (req.path.startsWith('/api')) {

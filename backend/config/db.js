@@ -1,26 +1,26 @@
+
 const fs = require('fs');
 const path = require('path');
 const mysql = require('mysql2/promise');
 
 const BACKEND_ROOT = path.resolve(__dirname, '..');
-const DEFAULT_PUBLIC_KEY_PATH = path.resolve(BACKEND_ROOT, 'certs', 'mysql-public-key.pem');
+const DEFAULT_PUBLIC_KEY_PATH = path.resolve(
+  BACKEND_ROOT,
+  'certs',
+  'mysql-public-key.pem'
+);
 
-/**
- * Resolve a MySQL RSA public key path relative to the backend source directory
- * so connection pools work regardless of the caller's working directory.
- */
 function resolvePublicKeyPath(configuredPath) {
   if (!configuredPath || !String(configuredPath).trim()) {
     return DEFAULT_PUBLIC_KEY_PATH;
   }
 
   const trimmed = String(configuredPath).trim();
-  return path.isAbsolute(trimmed) ? trimmed : path.resolve(BACKEND_ROOT, trimmed);
+  return path.isAbsolute(trimmed)
+    ? trimmed
+    : path.resolve(BACKEND_ROOT, trimmed);
 }
 
-/**
- * Load the trusted MySQL RSA public key for caching_sha2_password authentication.
- */
 function loadServerPublicKey(configuredPath = process.env.DB_PUBLIC_KEY_PATH) {
   const keyPath = resolvePublicKeyPath(configuredPath);
   try {
@@ -32,16 +32,9 @@ function loadServerPublicKey(configuredPath = process.env.DB_PUBLIC_KEY_PATH) {
   }
 }
 
-/**
- * Create a reusable MySQL connection pool configured for UTC timestamps,
- * utf8mb4 encoding, and pinned RSA public key authentication.
- */
 function createPool(overrides = {}) {
   const { serverPublicKeyPath, ...poolOverrides } = overrides;
-  const serverPublicKey =
-    poolOverrides.serverPublicKey !== undefined
-      ? poolOverrides.serverPublicKey
-      : loadServerPublicKey(serverPublicKeyPath ?? process.env.DB_PUBLIC_KEY_PATH);
+  const useTls = String(process.env.DB_SSL || '').toLowerCase() === 'true';
 
   const config = {
     host: process.env.DB_HOST || '127.0.0.1',
@@ -50,22 +43,43 @@ function createPool(overrides = {}) {
     password: process.env.DB_PASSWORD || '',
     database: process.env.DB_NAME || 'final_year_project_portal',
     waitForConnections: true,
-    connectionLimit: 15,
+    connectionLimit: Number(
+      process.env.DB_CONNECTION_LIMIT || (process.env.VERCEL ? 5 : 15)
+    ),
     queueLimit: 0,
     charset: 'utf8mb4',
     timezone: 'Z',
     connectTimeout: 10000,
-    ...poolOverrides,
-    serverPublicKey,
-    allowPublicKeyRetrieval: false
+    ...poolOverrides
   };
+
+  if (useTls) {
+    config.ssl = poolOverrides.ssl || {
+      minVersion: 'TLSv1.2'
+    };
+
+    delete config.serverPublicKey;
+    delete config.allowPublicKeyRetrieval;
+  } else {
+    config.serverPublicKey =
+      poolOverrides.serverPublicKey !== undefined
+        ? poolOverrides.serverPublicKey
+        : loadServerPublicKey(
+          serverPublicKeyPath ?? process.env.DB_PUBLIC_KEY_PATH
+        );
+
+    config.allowPublicKeyRetrieval = false;
+  }
 
   const pool = mysql.createPool(config);
 
   pool.on('connection', (connection) => {
     connection.query("SET time_zone = '+00:00'", (err) => {
       if (err) {
-        console.error('Failed to set UTC session time_zone on MySQL connection:', err.message);
+        console.error(
+          'Failed to set UTC session time_zone:',
+          err.message
+        );
       }
     });
   });
@@ -73,17 +87,9 @@ function createPool(overrides = {}) {
   return pool;
 }
 
-/**
- * Verify database connectivity using a lightweight query.
- */
 async function checkDatabaseHealth(pool) {
-  const connection = await pool.getConnection();
-  try {
-    await connection.query('SELECT 1 AS ok');
-    return true;
-  } finally {
-    connection.release();
-  }
+  const [rows] = await pool.query('SELECT 1 AS ok');
+  return Number(rows[0]?.ok) === 1;
 }
 
 module.exports = {

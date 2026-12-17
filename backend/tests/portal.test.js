@@ -1,6 +1,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { execFileSync } = require('child_process');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
@@ -1108,4 +1109,62 @@ test('Admin session enforces strict 30s inactivity timeout, ignores passive GET 
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test('MySQL pool configures strict TLS for TiDB when DB_SSL=true and Vercel serverless export works without listening', async () => {
+  const prevSsl = process.env.DB_SSL;
+  const prevVercel = process.env.VERCEL;
+  const prevLimit = process.env.DB_CONNECTION_LIMIT;
+  let pool;
+
+  try {
+    process.env.DB_SSL = 'true';
+    process.env.VERCEL = '1';
+    delete process.env.DB_CONNECTION_LIMIT;
+
+    pool = createPool();
+    const connConfig = pool.pool.config.connectionConfig;
+
+    assert.ok(connConfig.ssl && typeof connConfig.ssl === 'object');
+    assert.equal(connConfig.ssl.minVersion, 'TLSv1.2');
+    assert.notEqual(connConfig.ssl.rejectUnauthorized, false);
+    assert.equal(connConfig.serverPublicKey, undefined);
+    assert.equal(connConfig.allowPublicKeyRetrieval, false);
+    assert.equal(pool.pool.config.connectionLimit, 5);
+  } finally {
+    if (prevSsl === undefined) delete process.env.DB_SSL;
+    else process.env.DB_SSL = prevSsl;
+
+    if (prevVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = prevVercel;
+
+    if (prevLimit === undefined) delete process.env.DB_CONNECTION_LIMIT;
+    else process.env.DB_CONNECTION_LIMIT = prevLimit;
+
+    if (pool) {
+      await pool.end();
+    }
+  }
+
+  // Verify importing backend/server.js exports an Express app without calling app.listen()
+  const out = execFileSync(
+    process.execPath,
+    [
+      '-e',
+      "const http = require('http'); const origListen = http.Server.prototype.listen; let listened = false; http.Server.prototype.listen = function () { listened = true; return origListen.apply(this, arguments); }; const app = require('./server'); console.log(JSON.stringify({ isExpressApp: typeof app === 'function' && typeof app.handle === 'function', listened })); process.exit(0);"
+    ],
+    {
+      cwd: path.resolve(__dirname, '..'),
+      env: {
+        ...process.env,
+        VERCEL: '1',
+        DB_SSL: 'true',
+        SESSION_SECRET: 'test-serverless-secret-at-least-32-chars'
+      },
+      encoding: 'utf8'
+    }
+  );
+  const parsed = JSON.parse(out.trim());
+  assert.equal(parsed.isExpressApp, true);
+  assert.equal(parsed.listened, false);
 });
