@@ -1178,16 +1178,19 @@ test('TiDB serverless pool handles SQL formatting, transactions, sessions, and V
   const dupErr = normalizeTiDbError(new Error('Error 1062 (23000): Duplicate entry'));
   assert.equal(dupErr.code, 'ER_DUP_ENTRY');
 
-  // 6. Mock TiDB HTTP server verifying queries, transactions, sessions, login & logout
+  // 6. Mock TiDB HTTP server enforcing TiDB HTTP protocol rules (rejects BEGIN inside persist() session)
   const executedQueries = [];
   const sessionRows = new Map();
+  const projectsTable = [];
   const passwordHash = await bcrypt.hash('StrongAdminPass!2026', 10);
 
   const mockFetch = async (_url, init) => {
-    const { query } = JSON.parse(init.body || '{}');
+    const { query = '' } = JSON.parse(init.body || '{}');
+    const normalizedQuery = query.replace(/\s+/g, ' ').trim();
     const statefulAction = init.headers['TiDB-Stateful-Action'];
+    const tidbSession = init.headers['TiDB-Session'] || '';
     if (query) {
-      executedQueries.push(query);
+      executedQueries.push(normalizedQuery);
     }
 
     const makeResponse = (payload, sessionHeader = 'mock-tidb-session-1') => ({
@@ -1208,7 +1211,27 @@ test('TiDB serverless pool handles SQL formatting, transactions, sessions, and V
     });
 
     if (statefulAction === 'open' || statefulAction === 'close') {
-      return makeResponse({ rows: [], types: [] });
+      return makeResponse({ rows: [], types: [] }, 'mock-stateful-session');
+    }
+
+    // Reproduce exact TiDB production error if BEGIN is sent on an existing stateful session
+    if (query === 'BEGIN' && tidbSession) {
+      return {
+        ok: false,
+        status: 400,
+        statusText: 'Bad Request',
+        headers: { get: () => null },
+        async json() {
+          return { code: 49900001, message: 'Unsupported SQL. Support DQL, DML and DDL now' };
+        },
+        async text() {
+          return '{"code":49900001,"message":"Unsupported SQL. Support DQL, DML and DDL now"}';
+        }
+      };
+    }
+
+    if (query === 'BEGIN') {
+      return makeResponse({ rows: [], rowsAffected: 0 }, 'mock-tx-session');
     }
 
     if (query === 'SELECT 1 AS ok') {
@@ -1218,8 +1241,78 @@ test('TiDB serverless pool handles SQL formatting, transactions, sessions, and V
       });
     }
 
-    if (query.startsWith("SET time_zone = '+00:00'") || ['BEGIN', 'COMMIT', 'ROLLBACK'].includes(query)) {
-      return makeResponse({ rows: [], rowsAffected: 0 });
+    if (query.startsWith("SET time_zone = '+00:00'") || ['COMMIT', 'ROLLBACK'].includes(query)) {
+      return makeResponse({ rows: [], rowsAffected: 0 }, tidbSession || 'mock-tx-session');
+    }
+
+    if (query.startsWith("SELECT GET_LOCK(")) {
+      return makeResponse({
+        types: [{ name: 'acquired', type: 'BIGINT', nullable: false }],
+        rows: [['1']]
+      }, tidbSession);
+    }
+
+    if (query.startsWith("SELECT RELEASE_LOCK(")) {
+      return makeResponse({
+        types: [{ name: 'released', type: 'BIGINT', nullable: false }],
+        rows: [['1']]
+      }, tidbSession);
+    }
+
+    if (query === 'SELECT id FROM domains WHERE id = 1') {
+      return makeResponse({
+        types: [{ name: 'id', type: 'UNSIGNED INT', nullable: false }],
+        rows: [['1']]
+      }, tidbSession);
+    }
+
+    if (query.startsWith('SELECT id FROM projects WHERE domain_id =')) {
+      return makeResponse({
+        types: [{ name: 'id', type: 'UNSIGNED INT', nullable: false }],
+        rows: []
+      }, tidbSession);
+    }
+
+    if (query.includes('AS max_seq FROM projects')) {
+      return makeResponse({
+        types: [{ name: 'max_seq', type: 'UNSIGNED BIGINT', nullable: false }],
+        rows: [[String(projectsTable.length)]]
+      }, tidbSession);
+    }
+
+    if (normalizedQuery.startsWith('INSERT INTO projects')) {
+      const m = /VALUES \('([^']*)', (\d+), '([^']*)', '([^']*)', 'AVAILABLE'\)/.exec(normalizedQuery);
+      const id = projectsTable.length + 1;
+      if (m) {
+        projectsTable.push({
+          id,
+          project_code: m[1],
+          domain_id: Number(m[2]),
+          domain_name: 'Artificial Intelligence',
+          title: m[3],
+          abstract: m[4],
+          status: 'AVAILABLE'
+        });
+      }
+      return makeResponse({ rows: [], rowsAffected: 1, sLastInsertID: String(id) }, tidbSession);
+    }
+
+    if (normalizedQuery.includes('FROM projects p INNER JOIN domains d ON d.id = p.domain_id WHERE p.id =')) {
+      const p = projectsTable[projectsTable.length - 1];
+      return makeResponse({
+        types: [
+          { name: 'id', type: 'UNSIGNED INT', nullable: false },
+          { name: 'project_code', type: 'VARCHAR', nullable: false },
+          { name: 'domain_id', type: 'UNSIGNED INT', nullable: false },
+          { name: 'domain_name', type: 'VARCHAR', nullable: false },
+          { name: 'title', type: 'VARCHAR', nullable: false },
+          { name: 'abstract', type: 'TEXT', nullable: false },
+          { name: 'status', type: 'VARCHAR', nullable: false }
+        ],
+        rows: p
+          ? [[String(p.id), p.project_code, String(p.domain_id), p.domain_name, p.title, p.abstract, p.status]]
+          : []
+      });
     }
 
     if (query.startsWith('SELECT `data` AS data, `expires` as expires FROM `sessions`')) {
@@ -1288,8 +1381,9 @@ test('TiDB serverless pool handles SQL formatting, transactions, sessions, and V
 
   assert.equal(await checkDatabaseHealth(tidbPool), true);
 
-  // Test transactional connection lifecycle over HTTPS StatefulConnection
+  // Test transactional connection lifecycle (baseConnection.begin() + lazy statefulConnection)
   const conn = await tidbPool.getConnection();
+  await conn.query("SELECT GET_LOCK('fyp_portal_project_code', 5) AS acquired");
   await conn.beginTransaction();
   const [upd] = await conn.query("UPDATE projects SET status = 'LOCKED' WHERE id = ?", [1]);
   assert.equal(upd.affectedRows, 1);
@@ -1299,6 +1393,7 @@ test('TiDB serverless pool handles SQL formatting, transactions, sessions, and V
   );
   assert.equal(ins.insertId, 99);
   await conn.commit();
+  await conn.query("SELECT RELEASE_LOCK('fyp_portal_project_code')");
   conn.release();
   assert.ok(executedQueries.includes("SET time_zone = '+00:00'"));
   assert.ok(executedQueries.includes('BEGIN'));
@@ -1341,6 +1436,20 @@ test('TiDB serverless pool handles SQL formatting, transactions, sessions, and V
     const meRes = await client.req('/api/admin/me');
     assert.equal(meRes.status, 200);
     assert.equal(meRes.json.admin.username, 'admin');
+
+    // Regression test: POST /api/admin/projects must succeed over TiDB serverless HTTP driver
+    const createProjRes = await client.req('/api/admin/projects', {
+      method: 'POST',
+      headers: { 'X-CSRF-Token': loginRes.json.csrfToken },
+      body: {
+        domainId: 1,
+        title: 'Neural Triage System',
+        abstract: 'Clinical decision support system using interpretable deep learning models.'
+      }
+    });
+    assert.equal(createProjRes.status, 201);
+    assert.equal(createProjRes.json.project.project_code, 'PRJ-001');
+    assert.equal(createProjRes.json.project.title, 'Neural Triage System');
 
     const logoutRes = await client.req('/api/admin/logout', {
       method: 'POST',

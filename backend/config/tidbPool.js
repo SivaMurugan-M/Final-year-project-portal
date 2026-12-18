@@ -227,38 +227,95 @@ function createTiDbServerlessPool(config = {}) {
       return runQuery(baseConnection, sql, params);
     },
     async getConnection() {
-      let stateful;
-      try {
-        stateful = await baseConnection.persist();
-        await runQuery(stateful, "SET time_zone = '+00:00'");
-      } catch (err) {
-        if (stateful) {
-          stateful.close().catch(() => {});
+      let stateful = null;
+      let tx = null;
+      let released = false;
+
+      async function getStatefulConnection() {
+        if (released) {
+          throw new Error('Cannot use a released TiDB serverless connection.');
         }
-        throw normalizeTiDbError(err);
+        if (!stateful) {
+          try {
+            stateful = await baseConnection.persist();
+            await runQuery(stateful, "SET time_zone = '+00:00'");
+          } catch (err) {
+            if (stateful) {
+              stateful.close().catch(() => {});
+              stateful = null;
+            }
+            throw normalizeTiDbError(err);
+          }
+        }
+        return stateful;
       }
 
-      let released = false;
+      async function executeOnActiveSession(sql, params) {
+        if (released) {
+          throw new Error('Cannot query on a released TiDB serverless connection.');
+        }
+        if (tx) {
+          return runQuery(tx, sql, params);
+        }
+        const conn = await getStatefulConnection();
+        return runQuery(conn, sql, params);
+      }
+
       return {
         query(sql, params) {
-          return runQuery(stateful, sql, params);
+          return executeOnActiveSession(sql, params);
         },
         execute(sql, params) {
-          return runQuery(stateful, sql, params);
+          return executeOnActiveSession(sql, params);
         },
         async beginTransaction() {
-          await runQuery(stateful, 'BEGIN');
+          if (released) {
+            throw new Error('Cannot start a transaction on a released connection.');
+          }
+          if (tx) {
+            throw new Error('Transaction already active on this connection.');
+          }
+          try {
+            tx = await baseConnection.begin();
+          } catch (err) {
+            throw normalizeTiDbError(err);
+          }
         },
         async commit() {
-          await runQuery(stateful, 'COMMIT');
+          if (!tx) return;
+          const activeTx = tx;
+          try {
+            await activeTx.commit();
+          } catch (err) {
+            throw normalizeTiDbError(err);
+          } finally {
+            tx = null;
+          }
         },
         async rollback() {
-          await runQuery(stateful, 'ROLLBACK');
+          if (!tx) return;
+          const activeTx = tx;
+          try {
+            await activeTx.rollback();
+          } catch (err) {
+            throw normalizeTiDbError(err);
+          } finally {
+            tx = null;
+          }
         },
         release() {
           if (released) return;
           released = true;
-          stateful.close().catch(() => {});
+          if (tx) {
+            const danglingTx = tx;
+            tx = null;
+            danglingTx.rollback().catch(() => {});
+          }
+          if (stateful) {
+            const activeStateful = stateful;
+            stateful = null;
+            activeStateful.close().catch(() => {});
+          }
         }
       };
     },
