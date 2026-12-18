@@ -2,7 +2,7 @@
   "name": "final-year-project-portal-backend",
   "version": "1.0.0",
   "description": "Express + MySQL backend for Final Year Project Selection Portal",
-  "main": "server.js",
+  "main": "index.js",
   "scripts": {
     "start": "node server.js",
     "dev": "nodemon server.js",
@@ -22,5 +22,8 @@
   },
   "devDependencies": {
     "nodemon": "^3.1.9"
+  },
+  "allowScripts": {
+    "bcrypt@5.1.1": true
   }
 }

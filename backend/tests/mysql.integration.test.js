@@ -8,7 +8,7 @@ const {
   checkDatabaseHealth,
   loadServerPublicKey
 } = require('../config/db');
-const createApp = require('../app');
+const createApp = require('../appFactory');
 
 const TEST_DB_NAME = process.env.TEST_DB_NAME || '';
 const TEST_DB_PASSWORD = process.env.TEST_DB_PASSWORD || '';

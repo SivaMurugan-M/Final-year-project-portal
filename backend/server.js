@@ -2,7 +2,7 @@ const path = require('path');
 require('dotenv').config({ path: path.resolve(__dirname, '.env') });
 
 const { createPool, checkDatabaseHealth } = require('./config/db');
-const createApp = require('./app');
+const createApp = require('./appFactory');
 
 const PORT = Number(process.env.PORT || 5000);
 const SESSION_SECRET = process.env.SESSION_SECRET;

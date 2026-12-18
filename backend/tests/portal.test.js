@@ -8,7 +8,7 @@ const http = require('node:http');
 const bcrypt = require('bcrypt');
 const session = require('express-session');
 
-const createApp = require('../app');
+const createApp = require('../appFactory');
 const { createPool, DEFAULT_PUBLIC_KEY_PATH, resolvePublicKeyPath } = require('../config/db');
 const { getAdminIdleTimeoutMs, DEFAULT_ADMIN_IDLE_TIMEOUT_MS } = require('../config/session');
 const { SESSION_EXPIRED_MESSAGE } = require('../middleware/auth');
