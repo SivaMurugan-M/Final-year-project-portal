@@ -1,14 +1,21 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { execFileSync } = require('child_process');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const bcrypt = require('bcrypt');
 const session = require('express-session');
 
-const createApp = require('../app');
-const { createPool, DEFAULT_PUBLIC_KEY_PATH, resolvePublicKeyPath } = require('../config/db');
+const createApp = require('../appFactory');
+const { createPool, checkDatabaseHealth, DEFAULT_PUBLIC_KEY_PATH, resolvePublicKeyPath } = require('../config/db');
+const {
+  formatSql,
+  decodeUtcTimestamp,
+  normalizeTiDbError,
+  createTiDbServerlessPool
+} = require('../config/tidbPool');
 const { getAdminIdleTimeoutMs, DEFAULT_ADMIN_IDLE_TIMEOUT_MS } = require('../config/session');
 const { SESSION_EXPIRED_MESSAGE } = require('../middleware/auth');
 const {
@@ -1107,5 +1114,376 @@ test('Admin session enforces strict 30s inactivity timeout, ignores passive GET 
     assert.equal(afterLogoutDash.status, 401);
   } finally {
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('TiDB serverless pool handles SQL formatting, transactions, sessions, and Vercel entrypoint exports', async () => {
+  const prevSsl = process.env.DB_SSL;
+  const prevVercel = process.env.VERCEL;
+  const prevLimit = process.env.DB_CONNECTION_LIMIT;
+  const prevDriver = process.env.DB_DRIVER;
+  let vercelPool;
+  let mysql2TlsPool;
+
+  try {
+    process.env.DB_SSL = 'true';
+    process.env.VERCEL = '1';
+    delete process.env.DB_CONNECTION_LIMIT;
+    delete process.env.DB_DRIVER;
+
+    // 1. Vercel + DB_SSL=true selects tidb-serverless HTTPS driver automatically
+    vercelPool = createPool();
+    assert.equal(vercelPool.driver, 'tidb-serverless');
+    assert.equal(vercelPool.pool.config.connectionLimit, 5);
+
+    // 2. Explicit DB_DRIVER=mysql2 keeps strict TLS config on mysql2
+    process.env.DB_DRIVER = 'mysql2';
+    mysql2TlsPool = createPool();
+    const connConfig = mysql2TlsPool.pool.config.connectionConfig;
+    assert.ok(connConfig.ssl && typeof connConfig.ssl === 'object');
+    assert.equal(connConfig.ssl.minVersion, 'TLSv1.2');
+    assert.notEqual(connConfig.ssl.rejectUnauthorized, false);
+    assert.equal(connConfig.serverPublicKey, undefined);
+    assert.equal(connConfig.allowPublicKeyRetrieval, false);
+    assert.equal(mysql2TlsPool.pool.config.connectionLimit, 5);
+  } finally {
+    if (prevSsl === undefined) delete process.env.DB_SSL;
+    else process.env.DB_SSL = prevSsl;
+    if (prevVercel === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = prevVercel;
+    if (prevLimit === undefined) delete process.env.DB_CONNECTION_LIMIT;
+    else process.env.DB_CONNECTION_LIMIT = prevLimit;
+    if (prevDriver === undefined) delete process.env.DB_DRIVER;
+    else process.env.DB_DRIVER = prevDriver;
+
+    if (vercelPool) await vercelPool.end();
+    if (mysql2TlsPool) await mysql2TlsPool.end();
+  }
+
+  // 3. SQL formatter preserves ? inside string literals and handles ?? identifiers
+  const sessionSql = formatSql(
+    'SELECT ?? AS data, ?? AS expires FROM ?? WHERE ?? = ? AND note = \'What?\'',
+    ['data', 'expires', 'sessions', 'session_id', "abc'123"]
+  );
+  assert.equal(
+    sessionSql,
+    "SELECT `data` AS data, `expires` AS expires FROM `sessions` WHERE `session_id` = 'abc\\'123' AND note = 'What?'"
+  );
+
+  // 4. UTC timestamp decoder converts TiDB DATETIME/TIMESTAMP strings to UTC Date objects
+  const decoded = decodeUtcTimestamp('2026-12-18 06:15:00');
+  assert.equal(decoded.toISOString(), '2026-12-18T06:15:00.000Z');
+
+  // 5. Error normalization maps TiDB duplicate and network errors
+  const dupErr = normalizeTiDbError(new Error('Error 1062 (23000): Duplicate entry'));
+  assert.equal(dupErr.code, 'ER_DUP_ENTRY');
+
+  // 6. Mock TiDB HTTP server enforcing TiDB HTTP protocol rules (rejects BEGIN inside persist() session)
+  const executedQueries = [];
+  const sessionRows = new Map();
+  const projectsTable = [];
+  const passwordHash = await bcrypt.hash('StrongAdminPass!2026', 10);
+
+  const mockFetch = async (_url, init) => {
+    const { query = '' } = JSON.parse(init.body || '{}');
+    const normalizedQuery = query.replace(/\s+/g, ' ').trim();
+    const statefulAction = init.headers['TiDB-Stateful-Action'];
+    const tidbSession = init.headers['TiDB-Session'] || '';
+    if (query) {
+      executedQueries.push(normalizedQuery);
+    }
+
+    const makeResponse = (payload, sessionHeader = 'mock-tidb-session-1') => ({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      headers: {
+        get(name) {
+          return name.toLowerCase() === 'tidb-session' ? sessionHeader : null;
+        }
+      },
+      async json() {
+        return payload;
+      },
+      async text() {
+        return JSON.stringify(payload);
+      }
+    });
+
+    if (statefulAction === 'open' || statefulAction === 'close') {
+      return makeResponse({ rows: [], types: [] }, 'mock-stateful-session');
+    }
+
+    // Reproduce exact TiDB production error if BEGIN is sent on an existing stateful session
+    if (query === 'BEGIN' && tidbSession) {
+      return {
+        ok: false,
+        status: 400,
+        statusText: 'Bad Request',
+        headers: { get: () => null },
+        async json() {
+          return { code: 49900001, message: 'Unsupported SQL. Support DQL, DML and DDL now' };
+        },
+        async text() {
+          return '{"code":49900001,"message":"Unsupported SQL. Support DQL, DML and DDL now"}';
+        }
+      };
+    }
+
+    if (query === 'BEGIN') {
+      return makeResponse({ rows: [], rowsAffected: 0 }, 'mock-tx-session');
+    }
+
+    if (query === 'SELECT 1 AS ok') {
+      return makeResponse({
+        types: [{ name: 'ok', type: 'BIGINT', nullable: false }],
+        rows: [['1']]
+      });
+    }
+
+    if (query.startsWith("SET time_zone = '+00:00'") || ['COMMIT', 'ROLLBACK'].includes(query)) {
+      return makeResponse({ rows: [], rowsAffected: 0 }, tidbSession || 'mock-tx-session');
+    }
+
+    if (query.startsWith("SELECT GET_LOCK(")) {
+      return makeResponse({
+        types: [{ name: 'acquired', type: 'BIGINT', nullable: false }],
+        rows: [['1']]
+      }, tidbSession);
+    }
+
+    if (query.startsWith("SELECT RELEASE_LOCK(")) {
+      return makeResponse({
+        types: [{ name: 'released', type: 'BIGINT', nullable: false }],
+        rows: [['1']]
+      }, tidbSession);
+    }
+
+    if (query === 'SELECT id FROM domains WHERE id = 1') {
+      return makeResponse({
+        types: [{ name: 'id', type: 'UNSIGNED INT', nullable: false }],
+        rows: [['1']]
+      }, tidbSession);
+    }
+
+    if (query.startsWith('SELECT id FROM projects WHERE domain_id =')) {
+      return makeResponse({
+        types: [{ name: 'id', type: 'UNSIGNED INT', nullable: false }],
+        rows: []
+      }, tidbSession);
+    }
+
+    if (query.includes('AS max_seq FROM projects')) {
+      return makeResponse({
+        types: [{ name: 'max_seq', type: 'UNSIGNED BIGINT', nullable: false }],
+        rows: [[String(projectsTable.length)]]
+      }, tidbSession);
+    }
+
+    if (normalizedQuery.startsWith('INSERT INTO projects')) {
+      const m = /VALUES \('([^']*)', (\d+), '([^']*)', '([^']*)', 'AVAILABLE'\)/.exec(normalizedQuery);
+      const id = projectsTable.length + 1;
+      if (m) {
+        projectsTable.push({
+          id,
+          project_code: m[1],
+          domain_id: Number(m[2]),
+          domain_name: 'Artificial Intelligence',
+          title: m[3],
+          abstract: m[4],
+          status: 'AVAILABLE'
+        });
+      }
+      return makeResponse({ rows: [], rowsAffected: 1, sLastInsertID: String(id) }, tidbSession);
+    }
+
+    if (normalizedQuery.includes('FROM projects p INNER JOIN domains d ON d.id = p.domain_id WHERE p.id =')) {
+      const p = projectsTable[projectsTable.length - 1];
+      return makeResponse({
+        types: [
+          { name: 'id', type: 'UNSIGNED INT', nullable: false },
+          { name: 'project_code', type: 'VARCHAR', nullable: false },
+          { name: 'domain_id', type: 'UNSIGNED INT', nullable: false },
+          { name: 'domain_name', type: 'VARCHAR', nullable: false },
+          { name: 'title', type: 'VARCHAR', nullable: false },
+          { name: 'abstract', type: 'TEXT', nullable: false },
+          { name: 'status', type: 'VARCHAR', nullable: false }
+        ],
+        rows: p
+          ? [[String(p.id), p.project_code, String(p.domain_id), p.domain_name, p.title, p.abstract, p.status]]
+          : []
+      });
+    }
+
+    if (query.startsWith('SELECT `data` AS data, `expires` as expires FROM `sessions`')) {
+      const m = /WHERE `session_id` = '([^']*)'/.exec(query);
+      const sid = m ? m[1] : '';
+      const row = sessionRows.get(sid);
+      return makeResponse({
+        types: [
+          { name: 'data', type: 'MEDIUMTEXT', nullable: true },
+          { name: 'expires', type: 'UNSIGNED INT', nullable: false }
+        ],
+        rows: row ? [[row.data, String(row.expires)]] : []
+      });
+    }
+
+    if (query.startsWith('INSERT INTO `sessions`')) {
+      const m = /VALUES \('([^']*)', (\d+), '([\s\S]*)'\) ON DUPLICATE/.exec(query);
+      if (m) {
+        const [, sid, expires, rawData] = m;
+        sessionRows.set(sid, {
+          expires: Number(expires),
+          data: rawData
+            .replace(/\\"/g, '"')
+            .replace(/\\'/g, "'")
+            .replace(/\\\\/g, '\\')
+        });
+      }
+      return makeResponse({ rows: [], rowsAffected: 1 });
+    }
+
+    if (query.startsWith('DELETE FROM `sessions`')) {
+      const m = /WHERE `session_id` = '([^']*)'/.exec(query);
+      if (m) sessionRows.delete(m[1]);
+      return makeResponse({ rows: [], rowsAffected: 1 });
+    }
+
+    if (query.startsWith('SELECT id, username, password_hash FROM admins')) {
+      return makeResponse({
+        types: [
+          { name: 'id', type: 'UNSIGNED INT', nullable: false },
+          { name: 'username', type: 'VARCHAR', nullable: false },
+          { name: 'password_hash', type: 'VARCHAR', nullable: false }
+        ],
+        rows: [['1', 'admin', passwordHash]]
+      });
+    }
+
+    if (query.startsWith('UPDATE projects')) {
+      return makeResponse({ rows: [], rowsAffected: 1 });
+    }
+
+    if (query.startsWith('INSERT INTO selection_history')) {
+      return makeResponse({ rows: [], rowsAffected: 1, sLastInsertID: '99' });
+    }
+
+    return makeResponse({ rows: [], rowsAffected: 0 });
+  };
+
+  const tidbPool = createTiDbServerlessPool({
+    host: 'gateway01.ap-southeast-1.prod.aws.tidbcloud.com',
+    user: 'test_user',
+    password: 'test_password',
+    database: 'final_year_project_portal',
+    fetch: mockFetch
+  });
+
+  assert.equal(await checkDatabaseHealth(tidbPool), true);
+
+  // Test transactional connection lifecycle (baseConnection.begin() + lazy statefulConnection)
+  const conn = await tidbPool.getConnection();
+  await conn.query("SELECT GET_LOCK('fyp_portal_project_code', 5) AS acquired");
+  await conn.beginTransaction();
+  const [upd] = await conn.query("UPDATE projects SET status = 'LOCKED' WHERE id = ?", [1]);
+  assert.equal(upd.affectedRows, 1);
+  const [ins] = await conn.query(
+    "INSERT INTO selection_history (project_id, student_name, roll_number, department, action, performed_by) VALUES (?, ?, ?, ?, 'SELECTED', ?)",
+    [1, 'Aarav', '22CS01', 'CSE', 'Aarav']
+  );
+  assert.equal(ins.insertId, 99);
+  await conn.commit();
+  await conn.query("SELECT RELEASE_LOCK('fyp_portal_project_code')");
+  conn.release();
+  assert.ok(executedQueries.includes("SET time_zone = '+00:00'"));
+  assert.ok(executedQueries.includes('BEGIN'));
+  assert.ok(executedQueries.includes('COMMIT'));
+
+  // Test Express routes (health, csrf, POST login, persistent MySQLStore session, POST logout)
+  const { createSessionMiddleware } = require('../config/session');
+  const { store: mysqlSessionStore } = createSessionMiddleware({
+    pool: tidbPool,
+    sessionSecret: 'tidb-serverless-test-session-secret-32chars'
+  });
+  const app = createApp({
+    pool: tidbPool,
+    sessionSecret: 'tidb-serverless-test-session-secret-32chars',
+    sessionStore: mysqlSessionStore
+  });
+  const server = http.createServer(app);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const client = createHttpClient(`http://127.0.0.1:${port}`);
+
+  try {
+    const health = await client.req('/api/health');
+    assert.equal(health.status, 200);
+    assert.equal(health.json.database, 'connected');
+
+    const csrfRes = await client.req('/api/csrf-token');
+    assert.equal(csrfRes.status, 200);
+    assert.ok(csrfRes.json.csrfToken);
+
+    const loginRes = await client.req('/api/admin/login', {
+      method: 'POST',
+      headers: { 'X-CSRF-Token': csrfRes.json.csrfToken },
+      body: { username: 'admin', password: 'StrongAdminPass!2026' }
+    });
+    assert.equal(loginRes.status, 200);
+    assert.equal(loginRes.json.admin.username, 'admin');
+    assert.equal(sessionRows.size, 1);
+
+    const meRes = await client.req('/api/admin/me');
+    assert.equal(meRes.status, 200);
+    assert.equal(meRes.json.admin.username, 'admin');
+
+    // Regression test: POST /api/admin/projects must succeed over TiDB serverless HTTP driver
+    const createProjRes = await client.req('/api/admin/projects', {
+      method: 'POST',
+      headers: { 'X-CSRF-Token': loginRes.json.csrfToken },
+      body: {
+        domainId: 1,
+        title: 'Neural Triage System',
+        abstract: 'Clinical decision support system using interpretable deep learning models.'
+      }
+    });
+    assert.equal(createProjRes.status, 201);
+    assert.equal(createProjRes.json.project.project_code, 'PRJ-001');
+    assert.equal(createProjRes.json.project.title, 'Neural Triage System');
+
+    const logoutRes = await client.req('/api/admin/logout', {
+      method: 'POST',
+      headers: { 'X-CSRF-Token': loginRes.json.csrfToken }
+    });
+    assert.equal(logoutRes.status, 200);
+    assert.equal(sessionRows.size, 0);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await mysqlSessionStore.close();
+    await tidbPool.end();
+  }
+
+  // 7. Verify importing backend/index.js and backend/server.js exports Express apps without calling app.listen()
+  for (const entry of ['./index', './server']) {
+    const out = execFileSync(
+      process.execPath,
+      [
+        '-e',
+        `const http = require('http'); const origListen = http.Server.prototype.listen; let listened = false; http.Server.prototype.listen = function () { listened = true; return origListen.apply(this, arguments); }; const app = require('${entry}'); console.log(JSON.stringify({ isExpressApp: typeof app === 'function' && typeof app.handle === 'function', listened })); process.exit(0);`
+      ],
+      {
+        cwd: path.resolve(__dirname, '..'),
+        env: {
+          ...process.env,
+          VERCEL: '1',
+          DB_SSL: 'true',
+          SESSION_SECRET: 'test-serverless-secret-at-least-32-chars'
+        },
+        encoding: 'utf8'
+      }
+    );
+    const parsed = JSON.parse(out.trim());
+    assert.equal(parsed.isExpressApp, true);
+    assert.equal(parsed.listened, false);
   }
 });

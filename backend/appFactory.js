@@ -46,7 +46,7 @@ function createApp({
 
   const configuredOrigins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
     .split(',')
-    .map((origin) => origin.trim())
+    .map((origin) => origin.trim().replace(/\/+$/, ''))
     .filter(Boolean);
 
   app.use(
@@ -56,11 +56,12 @@ function createApp({
         return callback(null, { origin: false, credentials: true });
       }
 
+      const normalizedOrigin = origin.replace(/\/+$/, '');
       const host = req.header('Host');
       const isSameHost =
-        host && (origin === `http://${host}` || origin === `https://${host}`);
+        host && (normalizedOrigin === `http://${host}` || normalizedOrigin === `https://${host}`);
 
-      if (configuredOrigins.includes(origin) || isSameHost) {
+      if (configuredOrigins.includes(normalizedOrigin) || isSameHost) {
         return callback(null, { origin: true, credentials: true });
       }
 
@@ -111,10 +112,10 @@ function createApp({
   // Any unmatched /api/* route returns 404 JSON
   app.use('/api', notFoundHandler);
 
-  // Serve compiled React frontend if built (for LAN / single-origin production usage)
+  // Serve compiled React frontend locally if built (disabled on Vercel serverless backend)
   const frontendDistDir = path.resolve(__dirname, '..', 'frontend', 'dist');
   const indexHtmlPath = path.join(frontendDistDir, 'index.html');
-  if (process.env.SERVE_FRONTEND !== 'false' && fs.existsSync(indexHtmlPath)) {
+  if (!process.env.VERCEL && process.env.SERVE_FRONTEND !== 'false' && fs.existsSync(indexHtmlPath)) {
     app.use(express.static(frontendDistDir));
     app.get('*', (req, res, next) => {
       if (req.path.startsWith('/api')) {

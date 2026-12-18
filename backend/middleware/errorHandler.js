@@ -1,10 +1,12 @@
 const DB_UNAVAILABLE_CODES = new Set([
   'ECONNREFUSED',
+  'ECONNRESET',
   'ETIMEDOUT',
   'ENOTFOUND',
   'PROTOCOL_CONNECTION_LOST',
   'ER_ACCESS_DENIED_ERROR',
-  'ER_BAD_DB_ERROR'
+  'ER_BAD_DB_ERROR',
+  'ER_CON_COUNT_ERROR'
 ]);
 
 /**
@@ -34,7 +36,7 @@ function errorHandler(err, req, res, next) {
   if (DB_UNAVAILABLE_CODES.has(code)) {
     console.error('Database connection error:', code, err.message);
     return res.status(503).json({
-      error: 'Database service is currently unavailable. Please ensure the local MySQL server is running and try again.'
+      error: 'Database service is currently unavailable. Please try again shortly.'
     });
   }
 

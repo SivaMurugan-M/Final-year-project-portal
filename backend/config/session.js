@@ -30,7 +30,7 @@ function createSessionMiddleware({ pool, sessionSecret, store: customStore }) {
     new MySQLStore(
       {
         createDatabaseTable: false,
-        clearExpired: true,
+        clearExpired: !process.env.VERCEL,
         checkExpirationInterval: 15 * 60 * 1000,
         expiration: TWO_HOURS_MS,
         endConnectionOnClose: !pool,
