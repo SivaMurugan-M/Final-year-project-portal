@@ -6,6 +6,7 @@
 !frontend/.env.example
 backend/.env
 frontend/.env
+.vercel
 
 # Certificates and private keys (never commit private keys)
 *.key

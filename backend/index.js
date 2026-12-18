@@ -1,3 +1,6 @@
+const path = require('path');
+require('dotenv').config({ path: path.resolve(__dirname, '.env') });
+
 const { createPool } = require('./config/db');
 const createApp = require('./appFactory');
 
@@ -9,7 +12,9 @@ if (!sessionSecret || sessionSecret.trim().length < 16) {
 
 const pool = createPool();
 
-module.exports = createApp({
+const app = createApp({
   pool,
   sessionSecret: sessionSecret.trim()
 });
+
+module.exports = app;

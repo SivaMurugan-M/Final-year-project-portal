@@ -46,7 +46,7 @@ function createApp({
 
   const configuredOrigins = (process.env.CLIENT_ORIGIN || 'http://localhost:5173')
     .split(',')
-    .map((origin) => origin.trim())
+    .map((origin) => origin.trim().replace(/\/+$/, ''))
     .filter(Boolean);
 
   app.use(
@@ -56,11 +56,12 @@ function createApp({
         return callback(null, { origin: false, credentials: true });
       }
 
+      const normalizedOrigin = origin.replace(/\/+$/, '');
       const host = req.header('Host');
       const isSameHost =
-        host && (origin === `http://${host}` || origin === `https://${host}`);
+        host && (normalizedOrigin === `http://${host}` || normalizedOrigin === `https://${host}`);
 
-      if (configuredOrigins.includes(origin) || isSameHost) {
+      if (configuredOrigins.includes(normalizedOrigin) || isSameHost) {
         return callback(null, { origin: true, credentials: true });
       }
 

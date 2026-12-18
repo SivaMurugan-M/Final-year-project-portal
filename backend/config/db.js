@@ -2,6 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const mysql = require('mysql2/promise');
+const { createTiDbServerlessPool } = require('./tidbPool');
 
 const BACKEND_ROOT = path.resolve(__dirname, '..');
 const DEFAULT_PUBLIC_KEY_PATH = path.resolve(
@@ -33,8 +34,12 @@ function loadServerPublicKey(configuredPath = process.env.DB_PUBLIC_KEY_PATH) {
 }
 
 function createPool(overrides = {}) {
-  const { serverPublicKeyPath, ...poolOverrides } = overrides;
+  const { serverPublicKeyPath, driver, ...poolOverrides } = overrides;
   const useTls = String(process.env.DB_SSL || '').toLowerCase() === 'true';
+  const resolvedDriver = driver || process.env.DB_DRIVER || '';
+  const useTiDbServerless =
+    resolvedDriver === 'tidb-serverless' ||
+    (useTls && Boolean(process.env.VERCEL) && resolvedDriver !== 'mysql2');
 
   const config = {
     host: process.env.DB_HOST || '127.0.0.1',
@@ -52,6 +57,10 @@ function createPool(overrides = {}) {
     connectTimeout: 10000,
     ...poolOverrides
   };
+
+  if (useTiDbServerless) {
+    return createTiDbServerlessPool(config);
+  }
 
   if (useTls) {
     config.ssl = poolOverrides.ssl || {
